@@ -26,6 +26,9 @@ bash "$REPO/build/package_bundle.sh" "$OUT"
 # 2. FBInk as a library, per platform.
 sh "$REPO/build/eink/build.sh" "$FBINK_DIR" "$SRC" "$REPO/build/eink/out"
 
+# 2b. Loader and touch shim for Kindles with Linux before 3.2.
+bash "$REPO/build/old-kernel/build.sh" "$STAGE/lib/ld-linux-armhf.so.3" "$REPO/build/old-kernel/out" "$SRC"
+
 # 3. Zips (symlinks stored as copies: both devices' USB storage is FAT).
 python3 - "$REPO" "$STAGE" "$DIST" "$VERSION" "$SRC" "$FBINK_DIR" "$RUNTIME_ROOT" <<'EOF'
 import glob, hashlib, os, stat, sys, zipfile
@@ -64,6 +67,11 @@ def runtime_files(z, base, device):
         add_tree(z, os.path.join(stage, d), f"{base}/{d}")
     add_file(z, os.path.join(repo, f"build/eink/out/libeink-{device}.so"), f"{base}/lib/libeink-{device}.so")
     add_file(z, os.path.join(pkg, "kobrowser/run.sh"), f"{base}/run.sh")
+    if device == "kindle":
+        old = os.path.join(repo, "build/old-kernel")
+        for f in ("ld-linux-old-kernel.so.3", "touchfix.so"):
+            add_file(z, os.path.join(old, "out", f), f"{base}/lib/{f}")
+        add_file(z, os.path.join(pkg, "kobrowser/old-kernel.sh"), f"{base}/old-kernel.sh")
     add_file(z, os.path.join(pkg, "README.txt"), f"{base}/README.txt")
     add_file(z, os.path.join(repo, "VERSION"), f"{base}/VERSION")
     licenses(z, base)

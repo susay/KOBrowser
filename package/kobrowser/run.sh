@@ -38,6 +38,14 @@ PROFILE=${KOBROWSER_PROFILE:-${PROFILE_DEFAULT:-$DIR/profile}}
 
 log() { echo "$(date +%T) run.sh: $*" >> "$LOG"; }
 
+# Linux before 3.2 (e.g. Kindle Paperwhite 3: 3.0.35) needs a patched loader, a
+# touchscreen shim and less memory use; see build/old-kernel/README.md.
+# KOBROWSER_OLD_KERNEL=0/1 overrides the detection.
+case $(uname -r) in 2.*|3.0.*|3.1.*|3.0-*|3.1-*) OLD_KERNEL=1 ;; *) OLD_KERNEL=0 ;; esac
+OLD_KERNEL=${KOBROWSER_OLD_KERNEL:-$OLD_KERNEL}
+[ -f "$DIR/old-kernel.sh" ] && [ -f "$DIR/lib/ld-linux-old-kernel.so.3" ] || OLD_KERNEL=0
+[ "$OLD_KERNEL" = 1 ] && . "$DIR/old-kernel.sh"
+
 browser_pid() { [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null && cat "$PIDFILE"; }
 
 fonts_conf() {
@@ -67,7 +75,9 @@ fonts_conf() {
 # --- system UI handover for `launch` (no KOReader involved) ---------------
 take_screen() {
     : > "$TMP/kobrowser.state"
-    if [ "$DEVICE" = kindle ]; then
+    if [ "$DEVICE" = kindle ] && [ "$OLD_KERNEL" = 1 ]; then
+        old_take_screen
+    elif [ "$DEVICE" = kindle ]; then
         lipc-set-prop com.lab126.pillow disableEnablePillow disable 2>/dev/null && echo pillow >> "$TMP/kobrowser.state"
         killall -STOP awesome 2>/dev/null && echo awesome >> "$TMP/kobrowser.state"
     else
@@ -90,7 +100,9 @@ take_screen() {
 
 give_back_screen() {
     [ -f "$TMP/kobrowser.state" ] || return 0
-    if [ "$DEVICE" = kindle ]; then
+    if grep -q gui "$TMP/kobrowser.state"; then
+        old_give_back_screen
+    elif [ "$DEVICE" = kindle ]; then
         grep -q awesome "$TMP/kobrowser.state" && killall -CONT awesome 2>/dev/null
         grep -q pillow "$TMP/kobrowser.state" && lipc-set-prop com.lab126.pillow disableEnablePillow enable 2>/dev/null
         DISPLAY=:0 xrefresh 2>/dev/null
@@ -136,23 +148,44 @@ run_browser() {
     fi
     SCALE=${KOBROWSER_SCALE:-2}
 
+    LD=ld-linux-armhf.so.3 PRELOAD=${KOBROWSER_PRELOAD:-} JS=--jitless ONE=
+    if [ "$OLD_KERNEL" = 1 ]; then
+        LD=ld-linux-old-kernel.so.3 PRELOAD="$DIR/lib/touchfix.so${PRELOAD:+ $PRELOAD}"
+        # One process instead of three saves about 100 MB.
+        ONE=--single-process
+        # Fast JavaScript; after a crash the safe mode is used until the file
+        # "nojit" is deleted.
+        [ -e "$DIR/nojit" ] || JS=--no-jitless
+        strip_init; rm -f "$TMP/kobrowser.drawn"
+        say "Starting"
+    fi
+
     log "starting on $DEVICE: $url"
+    [ "$OLD_KERNEL" = 1 ] && log "old kernel mode, $(avail_mb) MB available"
     # KOBROWSER_PRELOAD: a debugging library loaded first (ld.so --preload).
-    "$DIR/lib/ld-linux-armhf.so.3" --library-path "$DIR/lib" ${KOBROWSER_PRELOAD:+--preload "$KOBROWSER_PRELOAD"} "$DIR/bin/content_shell" \
+    "$DIR/lib/$LD" --library-path "$DIR/lib" ${PRELOAD:+--preload "$PRELOAD"} "$DIR/bin/content_shell" \
         --browser-subprocess-path="$DIR/bin/content_shell.sh" \
         --no-zygote --no-sandbox --ozone-platform=fbdev \
         --user-data-dir="$PROFILE" --disk-cache-dir="$TMP/kobrowser-cache" --disk-cache-size=33554432 \
         --disable-dev-shm-usage \
         --remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 \
-        --js-flags=--jitless \
+        --js-flags=$JS \
         --disable-gpu --in-process-gpu --disable-gpu-compositing --disable-software-rasterizer \
         --enable-low-end-device-mode --disable-site-isolation-trials --renderer-process-limit=1 \
         --force-device-scale-factor="$SCALE" \
         --disable-background-networking --disable-component-update --mute-audio \
         --enable-features=NetworkServiceInProcess2 --disable-smooth-scrolling \
-        --enable-logging=stderr ${KOBROWSER_FLAGS:-} "$url" >> "$LOG" 2>&1 < /dev/null &
+        --enable-logging=stderr $ONE ${KOBROWSER_FLAGS:-} "$url" >> "$LOG" 2>&1 < /dev/null &
     bpid=$!
     echo $bpid > "$PIDFILE"
+    if [ "$OLD_KERNEL" = 1 ]; then
+        echo 900 > /proc/$bpid/oom_score_adj 2>/dev/null
+        guard $bpid &
+        gpid=$!
+        echo -900 > /proc/$gpid/oom_score_adj 2>/dev/null
+        # Sleep isn't handled while the UI is stopped: stay awake meanwhile.
+        [ "$DEVICE" = kindle ] && lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null
+    fi
 
     # Freeze the caller (KOReader) while the browser owns the screen.
     if [ -n "${KO_PID:-}" ]; then
@@ -163,6 +196,15 @@ run_browser() {
     wait $bpid
     rc=$?
     log "browser exited ($rc)"
+    if [ "$OLD_KERNEL" = 1 ]; then
+        kill $gpid 2>/dev/null
+        case $rc in 132|133|134|135|139)
+            [ $JS = --no-jitless ] && : > "$DIR/nojit" && log "crashed, next time without fast JavaScript" ;;
+        esac
+        [ "$DEVICE" = kindle ] && lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null
+        log "least memory $(cat "$TMP/kobrowser.minmem" 2>/dev/null) MB"
+        cp "$LOG" "$DIR/last.log" 2>/dev/null   # readable over USB
+    fi
     rm -f "$PIDFILE"
     [ -n "${KO_PID:-}" ] && kill -CONT "$KO_PID" 2>/dev/null
     return 0

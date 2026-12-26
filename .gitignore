@@ -11,3 +11,4 @@ tools/out/
 .venv/
 .DS_Store
 *.log
+build/old-kernel/out/
